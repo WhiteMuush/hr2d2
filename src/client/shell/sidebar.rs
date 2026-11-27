@@ -674,6 +674,7 @@ pub(in crate::client::shell) fn render_parent_group_toggle(
 fn space_row_gap(rows: &[SpaceRow], position: usize, row_gap: u16) -> u16 {
     match (rows.get(position), rows.get(position + 1)) {
         (_, None) | (Some(SpaceRow::GroupHeader { .. }), _) => 0,
+        (_, Some(SpaceRow::GroupHeader { .. })) => row_gap.max(1),
         (_, Some(SpaceRow::Workspace { entry, .. })) if entry.indented => 0,
         _ => row_gap,
     }

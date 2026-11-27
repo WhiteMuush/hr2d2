@@ -103,6 +103,24 @@ fn collapsed_group_hides_members_and_shows_count() {
 }
 
 #[test]
+fn a_blank_row_separates_each_group_but_not_its_members() {
+    let mut state = grouped_state(&[("SOC", &["ws_2"]), ("Perso", &["ws_3"])]);
+    let frame = state.compose(106, 24).expect("grouped sidebar");
+    let rows = frame_rows(&frame);
+    let sidebar_row = |index: usize| rows[index].chars().take(20).collect::<String>();
+
+    let alpha = row_of(&rows, "alpha");
+    let soc = row_of(&rows, "▾ SOC");
+    let beta = row_of(&rows, "beta");
+    let perso = row_of(&rows, "▾ Perso");
+    assert_eq!(soc, alpha + 2);
+    assert!(sidebar_row(alpha + 1).trim().is_empty());
+    assert_eq!(beta, soc + 1);
+    assert_eq!(perso, beta + 2);
+    assert!(sidebar_row(beta + 1).trim().is_empty());
+}
+
+#[test]
 fn empty_expanded_group_shows_zero_count() {
     let mut state = grouped_state(&[("Perso", &[])]);
     let frame = state.compose(106, 24).expect("grouped sidebar");
@@ -632,12 +650,13 @@ fn dropping_at_end_of_ungrouped_section_ungroups_and_moves_last() {
     let mut state = grouped_state(&[("SOC", &["ws_2"])]);
     state.compose(106, 24).expect("grouped sidebar");
     let gamma = workspace_hit(&state, "ws_3").expect("gamma row").rect;
+    let blank_above_header = header_rect(&state, "SOC").y - 1;
 
     let release = drag_workspace(
         &mut state,
         "ws_2",
         (gamma.x + 2, gamma.y),
-        (gamma.x + 2, gamma.y),
+        (gamma.x + 2, blank_above_header),
     );
 
     assert_eq!(state.space_groups.group_of("ws_2"), None);
