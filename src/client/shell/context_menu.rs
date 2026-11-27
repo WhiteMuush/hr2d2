@@ -4,8 +4,11 @@ impl ClientContextMenuOverlay {
     pub(super) fn items(&self) -> Vec<ClientContextMenuItem> {
         use ClientContextMenuAction as Action;
 
-        let item = |label, action| ClientContextMenuItem { label, action };
-        match &self.target {
+        let item = |label: &'static str, action| ClientContextMenuItem {
+            label: std::borrow::Cow::Borrowed(label),
+            action,
+        };
+        let mut items = match &self.target {
             ClientContextMenuTarget::Workspace { is_git: false, .. } => {
                 vec![item("Rename", Action::Rename), item("Close", Action::Close)]
             }
@@ -45,6 +48,16 @@ impl ClientContextMenuOverlay {
                     Action::ToggleGroup,
                 ),
             ],
+            ClientContextMenuTarget::SpaceGroup { collapsed, .. } => vec![
+                item("Rename group", Action::RenameSpaceGroup),
+                item(
+                    if *collapsed { "Expand" } else { "Collapse" },
+                    Action::ToggleSpaceGroup,
+                ),
+                item("Move group up", Action::MoveSpaceGroupUp),
+                item("Move group down", Action::MoveSpaceGroupDown),
+                item("Delete group", Action::DeleteSpaceGroup),
+            ],
             ClientContextMenuTarget::Tab { .. } => vec![
                 item("New tab", Action::NewTab),
                 item("Rename", Action::Rename),
@@ -79,7 +92,28 @@ impl ClientContextMenuOverlay {
                 ]);
                 items
             }
+            ClientContextMenuTarget::MoveToSpaceGroup { groups, .. } => groups
+                .iter()
+                .enumerate()
+                .map(|(index, name)| ClientContextMenuItem {
+                    label: std::borrow::Cow::Owned(name.clone()),
+                    action: Action::MoveToSpaceGroup(index),
+                })
+                .chain([item("+ New group...", Action::NewSpaceGroup)])
+                .collect(),
+        };
+        if let ClientContextMenuTarget::Workspace {
+            space_groups_active: true,
+            in_space_group,
+            ..
+        } = &self.target
+        {
+            items.push(item("Move to group...", Action::MoveToSpaceGroupMenu));
+            if *in_space_group {
+                items.push(item("Remove from group", Action::RemoveFromSpaceGroup));
+            }
         }
+        items
     }
 }
 
@@ -108,14 +142,20 @@ impl ClientShellState {
         let collapsed = worktree.is_some_and(|worktree| {
             self.group_is_collapsed(&self.active_endpoint_id, &worktree.key)
         });
+        let is_linked_worktree = worktree.is_some_and(|worktree| worktree.is_linked_worktree);
+        // A linked worktree always follows its parent's group.
+        let space_groups_active = self.space_groups_active() && !is_linked_worktree;
+        let in_space_group = self.space_groups.group_of(&workspace_id).is_some();
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             target: ClientContextMenuTarget::Workspace {
                 workspace_id,
                 is_git: worktree.is_some() || workspace.branch.is_some(),
-                is_linked_worktree: worktree.is_some_and(|worktree| worktree.is_linked_worktree),
+                is_linked_worktree,
                 has_worktree_children,
                 close_group,
                 collapsed,
+                space_groups_active,
+                in_space_group,
             },
             x,
             y,
@@ -191,6 +231,23 @@ impl ClientShellState {
             outcome.repaint = true;
             return;
         };
+        if let (
+            ClientContextMenuAction::MoveToSpaceGroupMenu,
+            ClientContextMenuTarget::Workspace { workspace_id, .. },
+        ) = (action, &menu.target)
+        {
+            self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+                target: ClientContextMenuTarget::MoveToSpaceGroup {
+                    workspace_id: workspace_id.clone(),
+                    groups: self.space_groups.names(),
+                },
+                x: menu.x,
+                y: menu.y,
+                highlighted: 0,
+            }));
+            outcome.repaint = true;
+            return;
+        }
         match menu.target {
             ClientContextMenuTarget::Workspace {
                 workspace_id,
@@ -215,8 +272,68 @@ impl ClientShellState {
                 action,
                 outcome,
             ),
+            ClientContextMenuTarget::SpaceGroup { name, .. } => {
+                self.activate_space_group_context_action(name, action, outcome)
+            }
+            ClientContextMenuTarget::MoveToSpaceGroup {
+                workspace_id,
+                groups,
+            } => match action {
+                ClientContextMenuAction::MoveToSpaceGroup(index) => {
+                    let assigned = groups
+                        .get(index)
+                        .is_some_and(|name| self.space_groups.assign(&workspace_id, name).is_ok());
+                    if assigned {
+                        self.persist_chrome_preferences(outcome);
+                    }
+                }
+                ClientContextMenuAction::NewSpaceGroup => {
+                    self.overlay = Some(ClientShellOverlay::Rename(ClientRenameOverlay {
+                        title: "new group",
+                        input: TextEditor::new("", false),
+                        target: ClientRenameTarget::NewSpaceGroup { workspace_id },
+                    }));
+                }
+                _ => {}
+            },
         }
         outcome.repaint = true;
+    }
+
+    pub(super) fn open_space_group_context_menu(&mut self, name: String, x: u16, y: u16) {
+        let collapsed = self.space_groups.is_collapsed(&name);
+        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            target: ClientContextMenuTarget::SpaceGroup { name, collapsed },
+            x,
+            y,
+            highlighted: 0,
+        }));
+    }
+
+    fn activate_space_group_context_action(
+        &mut self,
+        name: String,
+        action: ClientContextMenuAction,
+        outcome: &mut ClientShellInput,
+    ) {
+        let changed = match action {
+            ClientContextMenuAction::RenameSpaceGroup => {
+                self.overlay = Some(ClientShellOverlay::Rename(ClientRenameOverlay {
+                    title: "rename group",
+                    input: TextEditor::new(&name, false),
+                    target: ClientRenameTarget::SpaceGroup { name },
+                }));
+                false
+            }
+            ClientContextMenuAction::ToggleSpaceGroup => self.space_groups.toggle_collapsed(&name),
+            ClientContextMenuAction::MoveSpaceGroupUp => self.space_groups.move_group(&name, -1),
+            ClientContextMenuAction::MoveSpaceGroupDown => self.space_groups.move_group(&name, 1),
+            ClientContextMenuAction::DeleteSpaceGroup => self.space_groups.delete(&name),
+            _ => false,
+        };
+        if changed {
+            self.persist_chrome_preferences(outcome);
+        }
     }
 
     fn activate_workspace_context_action(
@@ -259,6 +376,11 @@ impl ClientShellState {
             }
             ClientContextMenuAction::RemoveWorktree => {
                 self.begin_worktree_action_for(KeybindAction::RemoveWorktree, workspace_id, outcome)
+            }
+            ClientContextMenuAction::RemoveFromSpaceGroup => {
+                if self.space_groups.unassign(&workspace_id) {
+                    self.persist_chrome_preferences(outcome);
+                }
             }
             ClientContextMenuAction::ToggleGroup => {
                 let key = self.snapshot.as_deref().and_then(|snapshot| {

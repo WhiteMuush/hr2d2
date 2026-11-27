@@ -85,6 +85,7 @@ pub(super) enum ClientMobileTarget {
 pub(super) struct ShellHitMap {
     pub(super) machines: Vec<MachineHit>,
     pub(super) workspaces: Vec<WorkspaceHit>,
+    pub(super) space_group_headers: Vec<SpaceGroupHit>,
     pub(super) workspace_body: Rect,
     pub(super) workspace_scrollbar: Rect,
     pub(super) workspace_scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -239,6 +240,11 @@ pub(super) struct WorkspaceHit {
     pub(super) group_toggle: Option<(Rect, String)>,
 }
 
+pub(super) struct SpaceGroupHit {
+    pub(super) rect: Rect,
+    pub(super) name: String,
+}
+
 #[derive(Debug)]
 pub(crate) enum ClientShellAction {
     Endpoint {
@@ -314,6 +320,12 @@ pub(super) enum ClientRenameTarget {
     },
     Pane {
         pane_id: String,
+    },
+    SpaceGroup {
+        name: String,
+    },
+    NewSpaceGroup {
+        workspace_id: String,
     },
 }
 
@@ -525,6 +537,15 @@ pub(super) enum ClientContextMenuAction {
     Zoom,
     ToggleRightClickPassthrough,
     ClosePane,
+    RenameSpaceGroup,
+    ToggleSpaceGroup,
+    MoveSpaceGroupUp,
+    MoveSpaceGroupDown,
+    DeleteSpaceGroup,
+    MoveToSpaceGroupMenu,
+    MoveToSpaceGroup(usize),
+    NewSpaceGroup,
+    RemoveFromSpaceGroup,
 }
 
 #[derive(Debug)]
@@ -536,6 +557,8 @@ pub(super) enum ClientContextMenuTarget {
         has_worktree_children: bool,
         close_group: bool,
         collapsed: bool,
+        space_groups_active: bool,
+        in_space_group: bool,
     },
     Tab {
         tab_id: String,
@@ -548,6 +571,14 @@ pub(super) enum ClientContextMenuTarget {
         has_manual_label: bool,
         right_click_passthrough: bool,
     },
+    SpaceGroup {
+        name: String,
+        collapsed: bool,
+    },
+    MoveToSpaceGroup {
+        workspace_id: String,
+        groups: Vec<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -559,7 +590,7 @@ pub(super) struct ClientContextMenuOverlay {
 }
 
 pub(super) struct ClientContextMenuItem {
-    pub(super) label: &'static str,
+    pub(super) label: std::borrow::Cow<'static, str>,
     pub(super) action: ClientContextMenuAction,
 }
 
@@ -882,6 +913,7 @@ pub(crate) struct ClientShellState {
     pub(super) tab_press: Option<ClientTabPress>,
     pub(super) collapsed_groups: HashSet<String>,
     pub(super) remote_collapsed_groups: HashMap<ClientEndpointId, HashSet<String>>,
+    pub(super) space_groups: super::space_groups::SpaceGroups,
     pub(super) workspace_scroll: usize,
     pub(super) agent_scroll: usize,
     pub(super) pending_agent_reveal: Option<(ClientEndpointId, String)>,
@@ -985,7 +1017,7 @@ pub(super) fn release_notes_state(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WorkspaceEntry {
     pub(super) index: usize,
     pub(super) indented: bool,
@@ -1056,6 +1088,7 @@ impl ClientShellState {
             tab_press: None,
             collapsed_groups: preferences.collapsed_groups.into_iter().collect(),
             remote_collapsed_groups,
+            space_groups: super::space_groups::SpaceGroups::from_saved(preferences.space_groups),
             workspace_scroll: 0,
             agent_scroll: 0,
             pending_agent_reveal: None,
@@ -1183,12 +1216,59 @@ impl ClientShellState {
         }
     }
 
+    // Space groups only apply where the sidebar draws them: one local endpoint, expanded desktop.
+    pub(super) fn space_groups_active(&self) -> bool {
+        self.endpoints.len() <= 1
+            && self.active_endpoint_id.is_local()
+            && !self.sidebar_collapsed
+            && !self.mobile_layout_active()
+    }
+
+    fn reconcile_space_groups(&mut self, next: &ClientShellSnapshot) {
+        use super::space_groups::SpaceGroups;
+
+        let previous = self.snapshot.as_deref();
+        if !SpaceGroups::workspaces_changed(previous, next) {
+            return;
+        }
+        // Every attached client sees the same event: start from what another client
+        // may have saved since this one loaded its copy.
+        let mut reconciled = self
+            .config
+            .preferences_path
+            .as_deref()
+            .and_then(preferences::load)
+            .map(|saved| SpaceGroups::from_saved(saved.space_groups))
+            .unwrap_or_else(|| self.space_groups.clone());
+        let changed = reconciled.reconcile(previous, next);
+        self.space_groups = reconciled;
+        if changed {
+            self.persist_chrome_preferences(&mut ClientShellInput::default());
+        }
+    }
+
+    pub(super) fn sidebar_rows(
+        &self,
+        snapshot: &ClientShellSnapshot,
+    ) -> Vec<super::space_groups::SpaceRow> {
+        let empty_collapsed_groups = HashSet::new();
+        let collapsed_groups = self
+            .collapsed_groups_for_endpoint(&self.active_endpoint_id)
+            .unwrap_or(&empty_collapsed_groups);
+        let entries = render::workspace_entries(snapshot, collapsed_groups);
+        super::space_groups::arrange(snapshot, &entries, &self.space_groups, |entry| {
+            render::sidebar::entry_status(snapshot, entry, collapsed_groups)
+        })
+    }
+
     pub(super) fn navigation_workspace_entries(
         &self,
         snapshot: &ClientShellSnapshot,
     ) -> Vec<WorkspaceEntry> {
         let empty_collapsed_groups = HashSet::new();
-        if self.mobile_layout_active() {
+        if self.space_groups_active() {
+            super::space_groups::workspace_entries_of(&self.sidebar_rows(snapshot))
+        } else if self.mobile_layout_active() {
             render::workspace_entries(snapshot, &empty_collapsed_groups)
         } else {
             render::workspace_entries(
@@ -1209,6 +1289,19 @@ impl ClientShellState {
             return;
         }
         let target = self.snapshot.as_deref().and_then(|snapshot| {
+            if self.space_groups_active() {
+                use super::space_groups::SpaceRow;
+                // The sidebar scrolls by displayed row, and group headers are rows.
+                let rows = self.sidebar_rows(snapshot);
+                let position = rows.iter().position(|row| {
+                    matches!(row, SpaceRow::Workspace { entry, .. }
+                        if snapshot.workspaces[entry.index].workspace_id == workspace_id)
+                })?;
+                let header_above = position
+                    .checked_sub(1)
+                    .is_some_and(|above| matches!(rows[above], SpaceRow::GroupHeader { .. }));
+                return Some(position - usize::from(header_above));
+            }
             self.navigation_workspace_entries(snapshot)
                 .iter()
                 .position(|entry| snapshot.workspaces[entry.index].workspace_id == workspace_id)
@@ -1584,6 +1677,9 @@ impl ClientShellState {
                 }
                 Some(_) => {}
             }
+        }
+        if self.active_endpoint_id.is_local() {
+            self.reconcile_space_groups(&snapshot);
         }
         self.snapshot = Some(snapshot);
         self.reconcile_pending_workspace_highlight();

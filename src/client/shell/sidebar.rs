@@ -4,6 +4,10 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 
+use crate::client::shell::space_groups::{arrange, SpaceGroup, SpaceRow};
+
+const SPACE_GROUP_INDENT: u16 = 2;
+
 fn workspace_selection_background(palette: &Palette) -> ratatui::style::Color {
     if palette.selection_bg == ratatui::style::Color::Reset {
         palette.active_row_bg
@@ -227,6 +231,9 @@ pub(crate) fn render_sidebar(
     );
 
     let entries = workspace_entries(snapshot, state.collapsed_groups);
+    let space_rows = arrange(snapshot, &entries, state.space_groups, |entry| {
+        entry_status(snapshot, entry, state.collapsed_groups)
+    });
     let body = Rect::new(
         workspace_area.x,
         workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
@@ -236,10 +243,11 @@ pub(crate) fn render_sidebar(
             .saturating_sub(WORKSPACE_HEADER_ROWS + 1),
     );
     hits.workspace_body = body;
-    let row_heights = entries
+    let row_heights = space_rows
         .iter()
-        .map(|entry| {
-            snapshot
+        .map(|row| match row {
+            SpaceRow::GroupHeader { .. } => 1,
+            SpaceRow::Workspace { entry, .. } => snapshot
                 .workspaces
                 .get(entry.index)
                 .map(|workspace| {
@@ -253,17 +261,11 @@ pub(crate) fn render_sidebar(
                     .max(1)
                     .min(u16::MAX as usize) as u16
                 })
-                .unwrap_or(1)
+                .unwrap_or(1),
         })
         .collect::<Vec<_>>();
-    let gaps = entries
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            entries
-                .get(index + 1)
-                .map_or(0, |next| u16::from(!next.indented) * config.spaces.row_gap)
-        })
+    let gaps = (0..space_rows.len())
+        .map(|position| space_row_gap(&space_rows, position, config.spaces.row_gap))
         .collect::<Vec<_>>();
     let mut metrics = super::scroll::list_scroll_metrics(
         &row_heights,
@@ -272,10 +274,10 @@ pub(crate) fn render_sidebar(
         *state.workspace_scroll,
     );
     if !body.is_empty() && std::mem::take(state.reveal_focused_workspace) {
-        if let Some(target) = entries
-            .iter()
-            .position(|entry| snapshot.workspaces[entry.index].focused)
-        {
+        if let Some(target) = space_rows.iter().position(|row| {
+            matches!(row, SpaceRow::Workspace { entry, .. }
+                if snapshot.workspaces[entry.index].focused)
+        }) {
             *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
                 &row_heights,
                 &gaps,
@@ -299,7 +301,39 @@ pub(crate) fn render_sidebar(
     let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
     let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
     let mut y = body.y;
-    for (entry_position, entry) in entries.iter().enumerate().skip(*state.workspace_scroll) {
+    for (row_position, space_row) in space_rows.iter().enumerate().skip(*state.workspace_scroll) {
+        let gap = space_row_gap(&space_rows, row_position, config.spaces.row_gap);
+        let (entry, grouped) = match space_row {
+            SpaceRow::GroupHeader {
+                group,
+                members,
+                status,
+            } => {
+                let Some(group) = state.space_groups.groups().get(*group) else {
+                    continue;
+                };
+                if y >= body.bottom() {
+                    break;
+                }
+                let rect = Rect::new(body.x, y, content_width, 1);
+                render_space_group_header(
+                    buffer,
+                    rect,
+                    group,
+                    *members,
+                    *status,
+                    config.status_indicators,
+                    palette,
+                );
+                hits.space_group_headers.push(SpaceGroupHit {
+                    rect,
+                    name: group.name.clone(),
+                });
+                y = y.saturating_add(1 + gap);
+                continue;
+            }
+            SpaceRow::Workspace { entry, grouped } => (entry, *grouped),
+        };
         let Some(workspace) = snapshot.workspaces.get(entry.index) else {
             continue;
         };
@@ -309,7 +343,17 @@ pub(crate) fn render_sidebar(
         if y.saturating_add(row_height) > body.bottom() {
             break;
         }
-        let rect = Rect::new(body.x, y, content_width, row_height);
+        let inset = if grouped {
+            SPACE_GROUP_INDENT.min(content_width)
+        } else {
+            0
+        };
+        let rect = Rect::new(
+            body.x.saturating_add(inset),
+            y,
+            content_width.saturating_sub(inset),
+            row_height,
+        );
         let selected = state.selected_workspace_id.is_some_and(|target| {
             target.matches(state.active_endpoint_id, &workspace.workspace_id)
         });
@@ -349,9 +393,6 @@ pub(crate) fn render_sidebar(
             indented: entry.indented,
             group_toggle,
         });
-        let gap = entries
-            .get(entry_position + 1)
-            .map_or(0, |next| u16::from(!next.indented) * config.spaces.row_gap);
         y = y.saturating_add(row_height + gap);
     }
 
@@ -628,6 +669,72 @@ pub(in crate::client::shell) fn render_parent_group_toggle(
         Style::default().fg(palette.accent),
     );
     Some((toggle, key))
+}
+
+fn space_row_gap(rows: &[SpaceRow], position: usize, row_gap: u16) -> u16 {
+    match (rows.get(position), rows.get(position + 1)) {
+        (_, None) | (Some(SpaceRow::GroupHeader { .. }), _) => 0,
+        (_, Some(SpaceRow::Workspace { entry, .. })) if entry.indented => 0,
+        _ => row_gap,
+    }
+}
+
+fn render_space_group_header(
+    buffer: &mut Buffer,
+    rect: Rect,
+    group: &SpaceGroup,
+    members: usize,
+    status: Option<crate::api::schema::AgentStatus>,
+    indicators: crate::config::StatusIndicatorStyle,
+    palette: &Palette,
+) {
+    let toggle = if group.collapsed { "▸ " } else { "▾ " };
+    let x = put_segment(
+        buffer,
+        rect.x.saturating_add(1),
+        rect.y,
+        rect.right(),
+        toggle,
+        Style::default().fg(palette.accent),
+    );
+    let label = if group.collapsed || members == 0 {
+        format!("{} ({members})", group.name)
+    } else {
+        group.name.clone()
+    };
+    put_segment(
+        buffer,
+        x,
+        rect.y,
+        rect.right().saturating_sub(2),
+        &label,
+        Style::default()
+            .fg(palette.overlay0)
+            .add_modifier(Modifier::BOLD),
+    );
+    if let Some(status) = status.filter(|_| group.collapsed) {
+        put_text(
+            buffer,
+            rect.right().saturating_sub(1),
+            rect.y,
+            1,
+            status_icon(status, indicators),
+            Style::default().fg(status_color(status, palette)),
+        );
+    }
+}
+
+pub(in crate::client::shell) fn entry_status(
+    snapshot: &ClientShellSnapshot,
+    entry: &WorkspaceEntry,
+    collapsed_groups: &HashSet<String>,
+) -> crate::api::schema::AgentStatus {
+    snapshot
+        .workspaces
+        .get(entry.index)
+        .map_or(crate::api::schema::AgentStatus::Unknown, |workspace| {
+            displayed_workspace_status(snapshot, workspace, collapsed_groups)
+        })
 }
 
 pub(in crate::client::shell) fn displayed_workspace_status(

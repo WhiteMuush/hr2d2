@@ -987,6 +987,29 @@ impl ClientShellState {
                     label: Some(trimmed.to_owned()),
                 },
             )),
+            ClientRenameTarget::NewSpaceGroup { workspace_id } => {
+                let name = match self.space_groups.create(trimmed) {
+                    Ok(name) => Some(name),
+                    Err(super::space_groups::SpaceGroupError::DuplicateName) => {
+                        Some(trimmed.to_owned())
+                    }
+                    Err(_) => None,
+                };
+                if name.is_some_and(|name| self.space_groups.assign(&workspace_id, &name).is_ok()) {
+                    self.persist_chrome_preferences(outcome);
+                }
+                None
+            }
+            ClientRenameTarget::SpaceGroup { name } => {
+                match self.space_groups.rename(&name, trimmed) {
+                    Ok(_) => self.persist_chrome_preferences(outcome),
+                    Err(super::space_groups::SpaceGroupError::DuplicateName) => {
+                        self.set_endpoint_error(format!("group \"{trimmed}\" already exists"));
+                    }
+                    Err(_) => {}
+                }
+                None
+            }
         };
         if let Some(method) = method {
             self.push_endpoint_method(method, outcome);

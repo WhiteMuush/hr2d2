@@ -119,6 +119,8 @@ impl ClientShellState {
                         last_child: false,
                     })
                     .collect()
+            } else if self.space_groups_active() && endpoint.endpoint_id.is_local() {
+                super::space_groups::workspace_entries_of(&self.sidebar_rows(snapshot))
             } else {
                 let collapsed_groups = if mobile && surface_available {
                     &empty_collapsed_groups

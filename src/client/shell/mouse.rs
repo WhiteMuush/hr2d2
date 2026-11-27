@@ -509,6 +509,10 @@ impl ClientShellState {
     }
 
     fn workspace_drop_target_at(&self, point: (u16, u16)) -> Option<(Option<String>, u16)> {
+        // A group header is its own drop zone; the release handler reads it from the point.
+        if self.space_group_header_at(point).is_some() {
+            return None;
+        }
         if self.hits.workspace_body.height == 0
             || point.1 < self.hits.workspace_body.y.saturating_sub(1)
             || point.1 >= self.hits.new_workspace.y
@@ -519,24 +523,14 @@ impl ClientShellState {
             return None;
         }
         let snapshot = self.snapshot.as_deref()?;
+        if self.space_groups_active() {
+            return self.grouped_workspace_drop_target_at(point, snapshot);
+        }
         let mut slots = self
             .hits
             .workspaces
             .iter()
-            .filter(|hit| hit.endpoint_id == self.active_endpoint_id && !hit.indented)
-            .filter(|hit| {
-                hit.group_toggle.as_ref().is_none_or(|(_, key)| {
-                    snapshot
-                        .workspaces
-                        .iter()
-                        .find(|workspace| {
-                            workspace.worktree.as_ref().is_some_and(|worktree| {
-                                worktree.key == *key && !worktree.is_linked_worktree
-                            })
-                        })
-                        .is_some_and(|workspace| workspace.workspace_id == hit.workspace_id)
-                })
-            })
+            .filter(|hit| self.is_workspace_drop_anchor(hit, snapshot))
             .map(|hit| (Some(hit.workspace_id.clone()), hit.rect.y.saturating_sub(1)))
             .collect::<Vec<_>>();
         let empty_collapsed_groups = HashSet::new();
@@ -582,6 +576,143 @@ impl ClientShellState {
             .enumerate()
             .min_by_key(|(index, (_, row))| (point.1.abs_diff(*row), *index))
             .map(|(_, target)| target)
+    }
+
+    fn is_workspace_drop_anchor(&self, hit: &WorkspaceHit, snapshot: &ClientShellSnapshot) -> bool {
+        hit.endpoint_id == self.active_endpoint_id
+            && !hit.indented
+            && hit.group_toggle.as_ref().is_none_or(|(_, key)| {
+                snapshot
+                    .workspaces
+                    .iter()
+                    .find(|workspace| {
+                        workspace.worktree.as_ref().is_some_and(|worktree| {
+                            worktree.key == *key && !worktree.is_linked_worktree
+                        })
+                    })
+                    .is_some_and(|workspace| workspace.workspace_id == hit.workspace_id)
+            })
+    }
+
+    // Slots follow the displayed rows, not server order: "before X" joins X's group,
+    // and a section end (above a header, or the bottom) moves last into the section above.
+    fn grouped_workspace_drop_target_at(
+        &self,
+        point: (u16, u16),
+        snapshot: &ClientShellSnapshot,
+    ) -> Option<(Option<String>, u16)> {
+        let header_rows = self
+            .hits
+            .space_group_headers
+            .iter()
+            .map(|hit| hit.rect.y)
+            .collect::<HashSet<_>>();
+        let mut slots = self
+            .hits
+            .workspaces
+            .iter()
+            .filter(|hit| self.is_workspace_drop_anchor(hit, snapshot))
+            .map(|hit| (Some(hit.workspace_id.clone()), hit.rect.y.saturating_sub(1)))
+            .collect::<Vec<_>>();
+        slots.extend(
+            self.hits
+                .space_group_headers
+                .iter()
+                .map(|hit| (None, hit.rect.y.saturating_sub(1))),
+        );
+        let bottom = self
+            .hits
+            .workspaces
+            .iter()
+            .map(|hit| hit.rect.bottom())
+            .chain(
+                self.hits
+                    .space_group_headers
+                    .iter()
+                    .map(|hit| hit.rect.bottom()),
+            )
+            .max()?;
+        if bottom < self.hits.new_workspace.y {
+            slots.push((None, bottom));
+        }
+        slots
+            .into_iter()
+            .filter(|(_, row)| !header_rows.contains(row))
+            .enumerate()
+            .min_by_key(|(index, (_, row))| (point.1.abs_diff(*row), *index))
+            .map(|(_, target)| target)
+    }
+
+    fn space_group_at_slot(&self, before_workspace_id: Option<&str>, row: u16) -> Option<String> {
+        if let Some(before) = before_workspace_id {
+            return self.space_groups.group_of(before).map(str::to_owned);
+        }
+        let header_above = self
+            .hits
+            .space_group_headers
+            .iter()
+            .filter(|hit| hit.rect.y <= row)
+            .max_by_key(|hit| hit.rect.y);
+        let workspace_above = self
+            .hits
+            .workspaces
+            .iter()
+            .filter(|hit| hit.rect.y <= row)
+            .max_by_key(|hit| hit.rect.y);
+        match (header_above, workspace_above) {
+            (Some(header), Some(workspace)) if header.rect.y > workspace.rect.y => {
+                Some(header.name.clone())
+            }
+            (Some(header), None) => Some(header.name.clone()),
+            (_, Some(workspace)) => {
+                // Indented rows are worktree children; their group is their parent's.
+                let head = self
+                    .hits
+                    .workspaces
+                    .iter()
+                    .filter(|hit| !hit.indented && hit.rect.y <= workspace.rect.y)
+                    .max_by_key(|hit| hit.rect.y)?;
+                self.space_groups
+                    .group_of(&head.workspace_id)
+                    .map(str::to_owned)
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn drop_into_space_group(
+        &mut self,
+        workspace_id: &str,
+        group: Option<String>,
+        outcome: &mut ClientShellInput,
+    ) {
+        let linked_worktree = self.snapshot.as_deref().is_some_and(|snapshot| {
+            snapshot.workspaces.iter().any(|workspace| {
+                workspace.workspace_id == workspace_id
+                    && workspace
+                        .worktree
+                        .as_ref()
+                        .is_some_and(|worktree| worktree.is_linked_worktree)
+            })
+        });
+        if linked_worktree || self.space_groups.group_of(workspace_id) == group.as_deref() {
+            return;
+        }
+        let changed = match group {
+            Some(name) => self.space_groups.assign(workspace_id, &name).is_ok(),
+            None => self.space_groups.unassign(workspace_id),
+        };
+        if changed {
+            self.persist_chrome_preferences(outcome);
+        }
+    }
+
+    fn space_group_header_at(&self, point: (u16, u16)) -> Option<String> {
+        self.hits
+            .space_group_headers
+            .iter()
+            .find(|hit| super::contains(hit.rect, point))
+            .map(|hit| hit.name.clone())
     }
 
     fn workspace_move_method(
@@ -1226,10 +1357,11 @@ impl ClientShellState {
                     let source_workspace_id = press.workspace_id.clone();
                     let draggable = self.endpoint_workspace_is_draggable(press);
                     if draggable {
-                        if let Some(target) = self.workspace_drop_target_at(point) {
+                        let target = self.workspace_drop_target_at(point);
+                        if target.is_some() || self.space_group_header_at(point).is_some() {
                             self.chrome_drag = Some(ClientChromeDrag::Workspace {
                                 source_workspace_id,
-                                target: Some(target),
+                                target,
                             });
                             outcome.repaint = true;
                         }
@@ -1297,7 +1429,22 @@ impl ClientShellState {
                         source_workspace_id,
                         target,
                     } => {
-                        if let Some((before_workspace_id, _)) = target {
+                        if let Some(name) = self.space_group_header_at(point) {
+                            self.drop_into_space_group(&source_workspace_id, Some(name), outcome);
+                            if let Some(method) =
+                                self.workspace_move_method(&source_workspace_id, None)
+                            {
+                                self.push_endpoint_method(method, outcome);
+                            }
+                        } else if let Some((before_workspace_id, row)) = target {
+                            if self.space_groups_active()
+                                && before_workspace_id.as_deref()
+                                    != Some(source_workspace_id.as_str())
+                            {
+                                let group =
+                                    self.space_group_at_slot(before_workspace_id.as_deref(), row);
+                                self.drop_into_space_group(&source_workspace_id, group, outcome);
+                            }
                             if let Some(method) = self.workspace_move_method(
                                 &source_workspace_id,
                                 before_workspace_id.as_deref(),
@@ -1835,6 +1982,11 @@ impl ClientShellState {
                 if !self.config.mouse_capture {
                     return;
                 }
+                if let Some(name) = self.space_group_header_at(point) {
+                    self.open_space_group_context_menu(name, mouse.column, mouse.row);
+                    outcome.repaint = true;
+                    return;
+                }
                 let workspace_id = (!self.sidebar_collapsed)
                     .then(|| self.active_endpoint_workspace_at(point))
                     .flatten();
@@ -2085,6 +2237,13 @@ impl ClientShellState {
                         .tab_scroll
                         .saturating_add(1)
                         .min(tab_count.saturating_sub(1));
+                    outcome.repaint = true;
+                    return;
+                }
+                if let Some(name) = self.space_group_header_at(point) {
+                    if self.space_groups.toggle_collapsed(&name) {
+                        self.persist_chrome_preferences(outcome);
+                    }
                     outcome.repaint = true;
                     return;
                 }

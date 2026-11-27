@@ -28,6 +28,8 @@ pub(super) struct ClientChromePreferences {
     pub(super) collapsed_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) remote_collapsed_groups: Vec<ClientRemoteCollapsedGroups>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) space_groups: Vec<super::space_groups::SpaceGroup>,
 }
 
 pub(super) fn path_for_local_endpoint(socket_path: &Path) -> PathBuf {
@@ -120,6 +122,46 @@ mod tests {
 
         assert_eq!(preferences.collapsed_groups, ["/repo"]);
         assert!(preferences.remote_collapsed_groups.is_empty());
+    }
+
+    #[test]
+    fn legacy_preferences_load_without_space_groups() {
+        let preferences: ClientChromePreferences =
+            serde_json::from_str(r#"{"collapsed_groups":["/repo"]}"#)
+                .expect("legacy client chrome preferences");
+
+        assert!(preferences.space_groups.is_empty());
+    }
+
+    #[test]
+    fn space_groups_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "herdr-shell-space-groups-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let groups = vec![
+            super::super::space_groups::SpaceGroup {
+                name: "SOC".into(),
+                collapsed: true,
+                members: vec!["w9".into(), "wD".into()],
+            },
+            super::super::space_groups::SpaceGroup {
+                name: "Perso".into(),
+                collapsed: false,
+                members: Vec::new(),
+            },
+        ];
+        store(
+            &path,
+            ClientChromePreferences {
+                space_groups: groups.clone(),
+                ..ClientChromePreferences::default()
+            },
+        )
+        .expect("store space groups");
+        assert_eq!(load(&path).map(|saved| saved.space_groups), Some(groups));
+        std::fs::remove_file(path).expect("remove preferences");
     }
 
     #[test]
