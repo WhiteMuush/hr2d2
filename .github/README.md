@@ -1,4 +1,4 @@
-# hr2d2
+<h1 align="center">hr2d2</h1>
 
 **hr2d2 is my personal fork of [herdr](https://github.com/herdrdev/herdr)**, the terminal runtime for coding agents.
 
